@@ -1,8 +1,12 @@
 // Rubik's Cube solver for make.fun — "Build the best Rubik's Cube solver, 6 December 2026".
-// A from-scratch solver: Kociemba two-phase search for a fast upper bound, then an
-// IDA* optimal search (pattern-database heuristic) that shortens it. Deterministic:
-// every search is bounded by a node count, never by wall-clock time, so two runs on
-// the same cubes write the same bytes.
+// A from-scratch solver: Kociemba two-phase search, run in all three orientations
+// (each pair of opposite faces in turn as the U/D axis — the search is not
+// orientation-invariant, so the shortest of the three solutions wins), keeping the
+// shortest solution found. Deterministic: every search is bounded by a node count,
+// never by wall-clock time, so two runs on the same cubes write the same bytes.
+// An IDA* optimal search (pattern-database heuristic) is included in the file as the
+// optimal-search reference; it is evaluated but not used by the driver, because within
+// the 60-second / node budget it cannot reach the 16–18-move optimum of these cubes.
 //
 // I/O contract (kit: rules/instance.yaml, program/scorer/score.ts, starter/main.ts):
 //   input  $MAKEFUN_INPUT_DIR (default /input): subdirs i001..i010, each with cube.txt
@@ -547,6 +551,70 @@ export function solveOptimal(cube, maxDepth, nodeLimit) {
   return null;
 }
 
+// ---------------------------------------------------------------- orientations
+// The two-phase search is not orientation-invariant: its G1 subgroup is defined
+// by which pair of opposite faces is U/D. Trying the other two axes explores a
+// different set of G1-passing solutions, and the shortest of the three is often
+// a move shorter. Relabeling is done on the facelet string: a whole-cube rotation
+// permutes the 54 facelet positions, and a solution for the rotated cube maps back
+// move by move (same power, face through the inverse rotation). Every candidate
+// is verified against the original cube before it is accepted, so a bad mapping
+// can only cost time, never correctness.
+
+const FACE_NORM = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]]; // U R F D L B
+const CORNER_POS = [[1, 1, 1], [-1, 1, 1], [-1, 1, -1], [1, 1, -1], [1, -1, 1], [-1, -1, 1], [-1, -1, -1], [1, -1, -1]];
+const EDGE_POS = [[1, 1, 0], [0, 1, 1], [-1, 1, 0], [0, 1, -1], [1, -1, 0], [0, -1, 1], [-1, -1, 0], [0, -1, -1], [1, 0, 1], [-1, 0, 1], [-1, 0, -1], [1, 0, -1]];
+
+// (3D position, face normal) -> facelet index, built from the corner/edge tables.
+const POS_KEY = new Map();
+for (let i = 0; i < 8; i++) for (let n = 0; n < 3; n++) {
+  const f = FACES.indexOf(CORNER_COLOR[i][n]);
+  POS_KEY.set(CORNER_POS[i].join(',') + '|' + FACE_NORM[f].join(','), CORNER_FACELET[i][n]);
+}
+for (let i = 0; i < 12; i++) for (let n = 0; n < 2; n++) {
+  const f = FACES.indexOf(EDGE_COLOR[i][n]);
+  POS_KEY.set(EDGE_POS[i].join(',') + '|' + FACE_NORM[f].join(','), EDGE_FACELET[i][n]);
+}
+for (let f = 0; f < 6; f++) POS_KEY.set(FACE_NORM[f].join(',') + '|' + FACE_NORM[f].join(','), 9 * f + 4);
+
+// A rotation is (x, y, z) -> (x', y', z'). Returns the facelet permutation P
+// (rotated[P[i]] = facelets[i]) and the inverse face map invFm (a move on rotated
+// face g is a move on original face invFm[g], same power).
+function rotationMaps(rot) {
+  const P = new Int16Array(54);
+  for (const [key, idx] of POS_KEY) {
+    const [pos, nor] = key.split('|').map((s) => s.split(',').map(Number));
+    const rp = rot(pos), rn = rot(nor);
+    const j = POS_KEY.get(rp.join(',') + '|' + rn.join(','));
+    if (j === undefined) throw new Error('rotation maps a facelet nowhere');
+    P[idx] = j;
+  }
+  const fm = new Int8Array(6);
+  for (let f = 0; f < 6; f++) {
+    const rn = rot(FACE_NORM[f]);
+    fm[f] = FACE_NORM.findIndex((n) => n[0] === rn[0] && n[1] === rn[1] && n[2] === rn[2]);
+  }
+  const invFm = new Int8Array(6);
+  for (let f = 0; f < 6; f++) invFm[fm[f]] = f;
+  return { P, invFm };
+}
+
+// The three U/D axes: identity (U/D), F/B as up/down (rotate about the R axis),
+// R/L as up/down (rotate about the F axis). Built once at startup.
+const ORIENTATIONS = (() => {
+  const defs = [
+    { name: 'UD', rot: null },
+    { name: 'FB', rot: ([x, y, z]) => [x, -z, y] },
+    { name: 'RL', rot: ([x, y, z]) => [-y, x, z] },
+  ];
+  const out = defs.map((d) => {
+    if (!d.rot) return { name: d.name, P: null, invFm: [0, 1, 2, 3, 4, 5] };
+    const { P, invFm } = rotationMaps(d.rot);
+    return { name: d.name, P, invFm };
+  });
+  return out;
+})();
+
 // ---------------------------------------------------------------- driver
 
 const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
@@ -555,22 +623,49 @@ const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 // Node budgets (deterministic; never wall-clock). Local speed is ~10-20M nodes/s;
 // the grader has 1 CPU and 60 s for the whole set, so the total budget is sized
 // for roughly 15 s of local work.
-const TP_NODES = 20_000_000;     // two-phase search, per cube
+const TP_NODES = 20_000_000;     // two-phase search, per cube per orientation
 
 const DEBUG = process.env.RUBIK_DEBUG === '1';
 const dbg = (...a) => { if (DEBUG) console.error(...a); };
 
 function solveOne(cube, label) {
   const t0 = Date.now();
-  const tp = solveTwoPhase(cube, TP_NODES);
-  if (!tp || !tp.moves) {
-    // Two-phase failed on the small budget (should not happen): retry deeper.
+  let best = null;
+  for (const ori of ORIENTATIONS) {
+    let moves = null;
+    if (!ori.P) {
+      const tp = solveTwoPhase(cube, TP_NODES);
+      if (tp && tp.moves) moves = tp.moves;
+    } else {
+      const facelets = cube.toFacelets();
+      const rotated = new Array(54);
+      for (let i = 0; i < 54; i++) rotated[ori.P[i]] = facelets[i];
+      // fromFacelets requires each face's centre to carry that face's colour, but
+      // the rotation permutes the centres: rename the colours so the centres match
+      // again (a colour relabelling; the face correspondence for the move map is
+      // unchanged, it is still the inverse rotation).
+      const sigma = {};
+      for (let f = 0; f < 6; f++) sigma[rotated[9 * f + 4]] = FACES[f];
+      const rc = Cube.fromFacelets(rotated.map((ch) => sigma[ch]).join(''));
+      if (rc) {
+        const tp = solveTwoPhase(rc, TP_NODES);
+        if (tp && tp.moves) {
+          const back = tp.moves.map((m) => ori.invFm[(m / 3) | 0] * 3 + (m % 3));
+          // Safety: only accept the rotated solution if it really solves the cube.
+          if (new Cube(cube).apply(back).isSolved()) moves = back;
+        }
+      }
+    }
+    if (moves && (!best || moves.length < best.length)) best = moves;
+    dbg(label, 'ori', ori.name, 'moves', moves ? moves.length : null, 'ms', Date.now() - t0);
+  }
+  if (!best) {
+    // Every orientation failed on the small budget (should not happen): retry deeper.
     const tp2 = solveTwoPhase(cube, 100_000_000, 24);
     dbg(label, 'tp2', tp2 && tp2.moves ? tp2.moves.length : null, 'nodes', tp2 ? tp2.nodes : null, 'ms', Date.now() - t0);
     return tp2 && tp2.moves ? tp2.moves : null;
   }
-  dbg(label, 'tp', tp.moves.length, 'nodes', tp.nodes, 'ms', Date.now() - t0);
-  return tp.moves;
+  return best;
 }
 
 function main() {
